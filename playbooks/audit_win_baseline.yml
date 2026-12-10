@@ -1,0 +1,37 @@
+---
+- name: Windows Server Baseline Audit
+  hosts: win_servers
+  gather_facts: false
+
+  vars:
+    audit_output_dir: "/tmp/win-audit-reports"
+
+  tasks:
+    - name: Ensure local audit report directory exists on control node
+      ansible.builtin.file:
+        path: "{{ audit_output_dir }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+
+    - name: Gather Windows system baseline via PowerShell
+      ansible.windows.win_shell: |
+        $os = Get-CimInstance Win32_OperatingSystem
+        $cs = Get-CimInstance Win32_ComputerSystem
+        $disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,
+          @{Name="SizeGB";Expression={[math]::Round($_.Size/1GB,2)}},
+          @{Name="FreeGB";Expression={[math]::Round($_.FreeSpace/1GB,2)}}
+        [PSCustomObject]@{
+          ComputerName = $env:COMPUTERNAME
+          Domain       = $cs.Domain
+          OSName       = $os.Caption
+          OSVersion    = $os.Version
+          LastBootUp   = $os.LastBootUpTime
+          Disks        = $disks
+        } | ConvertTo-Json -Depth 3
+      register: win_baseline_raw
+      changed_when: false
+
+    - name: Display parsed Windows baseline summary
+      ansible.builtin.debug:
+        msg: "{{ win_baseline_raw.stdout | from_json }}"
