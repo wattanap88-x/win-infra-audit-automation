@@ -1,10 +1,14 @@
 ---
-- name: Windows Server Baseline Audit
+- name: Windows Server Baseline and Security Audit
   hosts: win_servers
   gather_facts: false
 
   vars:
     audit_output_dir: "/tmp/win-audit-reports"
+    critical_services:
+      - WinRM
+      - Dnscache
+      - LanmanServer
 
   tasks:
     - name: Ensure local audit report directory exists on control node
@@ -14,24 +18,33 @@
         mode: "0755"
       delegate_to: localhost
 
-    - name: Gather Windows system baseline via PowerShell
+    - name: Gather Windows system baseline, firewall, defender, and critical services via PowerShell
       ansible.windows.win_shell: |
         $os = Get-CimInstance Win32_OperatingSystem
         $cs = Get-CimInstance Win32_ComputerSystem
         $disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,
           @{Name="SizeGB";Expression={[math]::Round($_.Size/1GB,2)}},
           @{Name="FreeGB";Expression={[math]::Round($_.FreeSpace/1GB,2)}}
+
+        $firewall = Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction
+        $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, AntispywareEnabled
+        $services = Get-Service -Name @({{ critical_services | map('quote') | join(', ') }}) -ErrorAction SilentlyContinue |
+          Select-Object Name, Status, StartType
+
         [PSCustomObject]@{
-          ComputerName = $env:COMPUTERNAME
-          Domain       = $cs.Domain
-          OSName       = $os.Caption
-          OSVersion    = $os.Version
-          LastBootUp   = $os.LastBootUpTime
-          Disks        = $disks
-        } | ConvertTo-Json -Depth 3
+          ComputerName    = $env:COMPUTERNAME
+          Domain          = $cs.Domain
+          OSName          = $os.Caption
+          OSVersion       = $os.Version
+          LastBootUp      = $os.LastBootUpTime
+          Disks           = $disks
+          FirewallProfile = $firewall
+          DefenderStatus  = $defender
+          CriticalService = $services
+        } | ConvertTo-Json -Depth 4
       register: win_baseline_raw
       changed_when: false
 
-    - name: Display parsed Windows baseline summary
+    - name: Display parsed Windows baseline and security summary
       ansible.builtin.debug:
         msg: "{{ win_baseline_raw.stdout | from_json }}"
