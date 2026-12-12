@@ -17,3 +17,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install ansible pywinrm pyvmomi
 ansible-galaxy collection install ansible.windows
+
+## Controlled Hardening & Remediation (`playbooks/remediate_win_hardening.yml`)
+
+- **Check-only mode (default `enable_remediation=false`):** Collects SMBv1 status, Windows Firewall profile states, and critical service status into `reports/<host>_hardening_remediation.json` without changing target configuration.
+- **Remediation mode (`-e "enable_remediation=true"`):** Disables SMBv1 when enabled, enables Domain/Private/Public firewall profiles if disabled, and ensures critical services (`WinRM`, `W32Time`, `EventLog`, `LanmanServer`) are running and set to `auto`.
