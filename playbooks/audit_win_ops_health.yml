@@ -1,0 +1,84 @@
+---
+- name: Windows Server Operational Health Audit (Patch, Time Sync, Disk)
+  hosts: windows_servers
+  gather_facts: false
+  vars:
+    disk_free_warn_percent: 20
+
+  tasks:
+    - name: Ensure local reports directory exists on control node
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../reports"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Collect Windows Update, Time Sync, and Disk Space metrics
+      ansible.windows.win_shell: |
+        $ErrorActionPreference = 'SilentlyContinue'
+
+        # 1. Latest Installed Patches (Top 5 most recent HotFixes)
+        $hotfixes = Get-HotFix |
+          Sort-Object InstalledOn -Descending |
+          Select-Object -First 5 HotFixID, Description, InstalledOn |
+          ForEach-Object {
+            [PSCustomObject]@{
+              hotfix_id    = $_.HotFixID
+              description  = $_.Description
+              installed_on = if ($_.InstalledOn) { $_.InstalledOn.ToString("yyyy-MM-dd") } else { "Unknown" }
+            }
+          }
+
+        # 2. Time Synchronization (W32Time Service & NTP Source)
+        $w32timeSvc = Get-Service -Name W32Time
+        $ntpSource  = (w32tm /query /source 2>$null) -join ""
+        $w32Status  = (w32tm /query /status 2>$null)
+
+        # 3. Logical Disk Space (Fixed local drives)
+        $disks = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DriveType=3" |
+          ForEach-Object {
+            $sizeGB = [math]::Round($_.Size / 1GB, 2)
+            $freeGB = [math]::Round($_.FreeSpace / 1GB, 2)
+            $freePct = if ($_.Size -gt 0) { [math]::Round(($_.FreeSpace / $_.Size) * 100, 2) } else { 0 }
+            [PSCustomObject]@{
+              drive        = $_.DeviceID
+              volume_name  = $_.VolumeName
+              total_gb     = $sizeGB
+              free_gb      = $freeGB
+              free_percent = $freePct
+              low_space    = ($freePct -lt {{ disk_free_warn_percent }})
+            }
+          }
+
+        [PSCustomObject]@{
+          hostname         = $env:COMPUTERNAME
+          collected_at_utc = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          windows_updates  = @($hotfixes)
+          time_sync        = [PSCustomObject]@{
+            service_status = if ($w32timeSvc) { $w32timeSvc.Status.ToString() } else { "NotFound" }
+            ntp_source     = if ($ntpSource) { $ntpSource.Trim() } else { "Unavailable" }
+            raw_status     = @($w32Status)
+          }
+          disks            = @($disks)
+        } | ConvertTo-Json -Depth 4
+      register: ops_health_raw
+      changed_when: false
+
+    - name: Parse operational health JSON output
+      ansible.builtin.set_fact:
+        ops_health: "{{ ops_health_raw.stdout | from_json }}"
+
+    - name: Display operational health summary
+      ansible.builtin.debug:
+        msg: >-
+          Host {{ inventory_hostname }} | W32Time={{ ops_health.time_sync.service_status }}
+          (Source: {{ ops_health.time_sync.ntp_source }}) |
+          Disks checked={{ ops_health.disks | length }}
+
+    - name: Save operational health report to JSON file
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/../reports/{{ inventory_hostname }}_ops_health.json"
+        mode: "0644"
+        content: "{{ ops_health | to_nice_json }}"
+      delegate_to: localhost

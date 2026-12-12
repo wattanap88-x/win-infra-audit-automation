@@ -28,6 +28,7 @@ jobs:
         run: |
           ansible-playbook -i inventory/hosts.ini playbooks/audit_win_baseline.yml --syntax-check
           ansible-playbook -i inventory/hosts.ini playbooks/remediate_win_hardening.yml --syntax-check
+          ansible-playbook -i inventory/hosts.ini playbooks/audit_win_ops_health.yml --syntax-check
 
       - name: Validate Python syntax and run dry-run audit
         run: |

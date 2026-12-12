@@ -22,3 +22,7 @@ ansible-galaxy collection install ansible.windows
 
 - **Check-only mode (default `enable_remediation=false`):** Collects SMBv1 status, Windows Firewall profile states, and critical service status into `reports/<host>_hardening_remediation.json` without changing target configuration.
 - **Remediation mode (`-e "enable_remediation=true"`):** Disables SMBv1 when enabled, enables Domain/Private/Public firewall profiles if disabled, and ensures critical services (`WinRM`, `W32Time`, `EventLog`, `LanmanServer`) are running and set to `auto`.
+
+## Operational Health Audit (`playbooks/audit_win_ops_health.yml`)
+
+- **Read-only operational check:** Collects the latest 5 installed Windows HotFixes, `W32Time` synchronization status/NTP source, and logical drive free space (`disk_free_warn_percent: 20` threshold) into `reports/<host>_ops_health.json`.
