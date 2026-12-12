@@ -1,0 +1,79 @@
+---
+- name: Windows Server Security Hardening Check & Controlled Remediation
+  hosts: windows_servers
+  gather_facts: false
+  vars:
+    enable_remediation: false
+    critical_services:
+      - WinRM
+      - W32Time
+      - EventLog
+      - LanmanServer
+
+  tasks:
+    - name: Ensure local reports directory exists on control node
+      ansible.builtin.file:
+        path: "{{ playbook_dir }}/../reports"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      run_once: true
+
+    - name: Gather current SMBv1 and Firewall baseline state
+      ansible.windows.win_shell: |
+        $smb1 = (Get-SmbServerConfiguration).EnableSMB1Protocol
+        $fw = Get-NetFirewallProfile | Select-Object Name, Enabled
+        [PSCustomObject]@{
+          hostname = $env:COMPUTERNAME
+          smb1_enabled = $smb1
+          firewall_profiles = $fw
+        } | ConvertTo-Json -Depth 3
+      register: pre_check_raw
+      changed_when: false
+
+    - name: Parse pre-check JSON output
+      ansible.builtin.set_fact:
+        pre_check: "{{ pre_check_raw.stdout | from_json }}"
+
+    - name: Display remediation mode status
+      ansible.builtin.debug:
+        msg: >-
+          Host {{ inventory_hostname }} | enable_remediation={{ enable_remediation }} |
+          SMBv1 Enabled={{ pre_check.smb1_enabled }}
+
+    - name: Remediate - Disable SMBv1 protocol when remediation is enabled
+      ansible.windows.win_shell: |
+        Set-SmbServerConfiguration -EnableSMB1Protocol $false -Force
+      when:
+        - enable_remediation | bool
+        - pre_check.smb1_enabled | bool
+
+    - name: Remediate - Enable Windows Firewall across Domain, Private, and Public profiles
+      ansible.windows.win_shell: |
+        Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
+      when:
+        - enable_remediation | bool
+        - (pre_check.firewall_profiles | selectattr('Enabled', 'equalto', false) | list | length) > 0
+
+    - name: Remediate - Ensure critical Windows services are running and set to automatic
+      ansible.windows.win_service:
+        name: "{{ item }}"
+        start_mode: auto
+        state: started
+      loop: "{{ critical_services }}"
+      when: enable_remediation | bool
+
+    - name: Export hardening check and remediation summary report
+      ansible.builtin.copy:
+        dest: "{{ playbook_dir }}/../reports/{{ inventory_hostname }}_hardening_remediation.json"
+        mode: "0644"
+        content: |
+          {{
+            {
+              "host": inventory_hostname,
+              "remediation_executed": (enable_remediation | bool),
+              "initial_state": pre_check,
+              "managed_services": critical_services
+            } | to_nice_json
+          }}
+      delegate_to: localhost
