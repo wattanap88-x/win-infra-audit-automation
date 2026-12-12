@@ -1,3 +1,19 @@
-# Automated Windows Infrastructure Audit
+# Automated Windows Infrastructure & Security Audit
 
-Hands-on lab combining **Ansible**, **Python (`pywinrm`, `pyvmomi`)**, and **Git** for Windows Server & VMware auditing, AD/CIS security checks, and infrastructure automation.
+Enterprise-ready infrastructure automation lab combining **Ansible**, **Python (`pywinrm`, `pyvmomi`)**, **Ansible Vault**, and **Git** for Windows Server CIS/security baseline auditing, VMware vCenter inventory & snapshot hygiene tracking, and automated JSON reporting.
+
+## Architecture & Project Structure
+
+- `inventory/hosts.ini` – Target Windows Server inventory template
+- `group_vars/windows_servers/vars.yml` – WinRM HTTPS connection settings referencing vaulted credentials
+- `group_vars/windows_servers/vault.yml.example` – Template for encrypted WinRM service account credentials (`ansible-vault`)
+- `playbooks/audit_win_baseline.yml` – PowerShell-backed Windows Server baseline & security audit (OS build, Firewall profiles, Defender status, SMBv1 check, Local Administrators audit, critical services) with per-host JSON report export
+- `scripts/vcenter_inventory_audit.py` – VMware vCenter VM inventory, VMware Tools status, and stale snapshot (>7 days) detector supporting `--dry-run` and live vCenter API modes
+
+## Setup & Prerequisites
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install ansible pywinrm pyvmomi
+ansible-galaxy collection install ansible.windows
