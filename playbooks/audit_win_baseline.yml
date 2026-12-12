@@ -1,50 +1,62 @@
 ---
-- name: Windows Server Baseline and Security Audit
-  hosts: win_servers
+- name: Automated Windows Server Security & Baseline Audit
+  hosts: windows_servers
   gather_facts: false
-
   vars:
-    audit_output_dir: "/tmp/win-audit-reports"
+    report_dir: "../reports"
     critical_services:
       - WinRM
-      - Dnscache
+      - W32Time
+      - EventLog
       - LanmanServer
 
   tasks:
-    - name: Ensure local audit report directory exists on control node
+    - name: Ensure local reports directory exists on control node
       ansible.builtin.file:
-        path: "{{ audit_output_dir }}"
+        path: "{{ report_dir }}"
         state: directory
         mode: "0755"
       delegate_to: localhost
+      run_once: true
 
-    - name: Gather Windows system baseline, firewall, defender, and critical services via PowerShell
+    - name: Collect Windows Server baseline, firewall, defender, SMBv1, and admin audit via PowerShell
       ansible.windows.win_shell: |
         $os = Get-CimInstance Win32_OperatingSystem
-        $cs = Get-CimInstance Win32_ComputerSystem
-        $disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | Select-Object DeviceID,
-          @{Name="SizeGB";Expression={[math]::Round($_.Size/1GB,2)}},
-          @{Name="FreeGB";Expression={[math]::Round($_.FreeSpace/1GB,2)}}
+        $fw = Get-NetFirewallProfile | Select-Object Name, Enabled
+        $defender = Get-MpComputerStatus | Select-Object AMServiceEnabled, RealTimeProtectionEnabled, AntivirusSignatureLastUpdated
+        $smb1 = (Get-SmbServerConfiguration).EnableSMB1Protocol
+        $admins = (Get-LocalGroupMember -Group "Administrators" | Select-Object -ExpandProperty Name)
+        $services = Get-Service -Name {{ critical_services | join(',') }} -ErrorAction SilentlyContinue | Select-Object Name, Status, StartType
 
-        $firewall = Get-NetFirewallProfile | Select-Object Name, Enabled, DefaultInboundAction, DefaultOutboundAction
-        $defender = Get-MpComputerStatus -ErrorAction SilentlyContinue | Select-Object AntivirusEnabled, RealTimeProtectionEnabled, AntispywareEnabled
-        $services = Get-Service -Name @({{ critical_services | map('quote') | join(', ') }}) -ErrorAction SilentlyContinue |
-          Select-Object Name, Status, StartType
+        $result = [PSCustomObject]@{
+          hostname        = $env:COMPUTERNAME
+          os_caption      = $os.Caption
+          os_build        = $os.BuildNumber
+          last_boot_utc   = $os.LastBootUpTime.ToUniversalTime().ToString("o")
+          firewall        = $fw
+          defender        = $defender
+          smbv1_enabled   = $smb1
+          local_admins    = $admins
+          services        = $services
+          audited_at_utc  = (Get-Date).ToUniversalTime().ToString("o")
+        }
+        $result | ConvertTo-Json -Depth 4
+      register: audit_raw
 
-        [PSCustomObject]@{
-          ComputerName    = $env:COMPUTERNAME
-          Domain          = $cs.Domain
-          OSName          = $os.Caption
-          OSVersion       = $os.Version
-          LastBootUp      = $os.LastBootUpTime
-          Disks           = $disks
-          FirewallProfile = $firewall
-          DefenderStatus  = $defender
-          CriticalService = $services
-        } | ConvertTo-Json -Depth 4
-      register: win_baseline_raw
-      changed_when: false
+    - name: Parse audit JSON output
+      ansible.builtin.set_fact:
+        audit_data: "{{ audit_raw.stdout | from_json }}"
 
-    - name: Display parsed Windows baseline and security summary
+    - name: Save per-host JSON audit report on control node
+      ansible.builtin.copy:
+        content: "{{ audit_data | to_nice_json }}"
+        dest: "{{ report_dir }}/{{ inventory_hostname }}_baseline_audit.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Display baseline summary
       ansible.builtin.debug:
-        msg: "{{ win_baseline_raw.stdout | from_json }}"
+        msg:
+          - "Host: {{ audit_data.hostname }} ({{ audit_data.os_caption }})"
+          - "SMBv1 Enabled (Should be False): {{ audit_data.smbv1_enabled }}"
+          - "Local Admins Count: {{ audit_data.local_admins | length }}"

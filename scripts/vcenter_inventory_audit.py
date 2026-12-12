@@ -1,110 +1,192 @@
+#!/usr/bin/env python3
+"""VMware vCenter VM Inventory & Snapshot Hygiene Audit Script."""
+
 import argparse
+import datetime as dt
 import json
 import os
 import ssl
-from datetime import datetime, timezone
+from typing import Any, Dict, List
 
-from pyVim.connect import Disconnect, SmartConnect
+from pyVim import connect
 from pyVmomi import vim
 
 
-def build_sample_audit() -> dict:
-    """Return a sample VMware inventory audit payload for offline testing."""
+def get_sample_report(snapshot_max_days: int) -> Dict[str, Any]:
+    """Return realistic sample data for dry-run demonstrations."""
     return {
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "mode": "sample-dry-run",
+        "mode": "dry-run",
+        "generated_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "snapshot_threshold_days": snapshot_max_days,
         "summary": {
             "total_vms": 3,
             "powered_on": 2,
             "powered_off": 1,
+            "stale_snapshots_found": 1,
         },
         "vms": [
-            {"name": "WIN-DC01", "power_state": "poweredOn", "guest_os": "Windows Server 2022", "num_cpu": 4, "memory_gb": 16},
-            {"name": "WIN-APP01", "power_state": "poweredOn", "guest_os": "Windows Server 2022", "num_cpu": 4, "memory_gb": 8},
-            {"name": "WIN-TEST02", "power_state": "poweredOff", "guest_os": "Windows Server 2019", "num_cpu": 2, "memory_gb": 4},
+            {
+                "name": "WIN-DC01-PROD",
+                "power_state": "poweredOn",
+                "guest_os": "Microsoft Windows Server 2022 (64-bit)",
+                "vcpu": 4,
+                "memory_gb": 16,
+                "ip_address": "10.10.10.11",
+                "vmware_tools": "toolsOk",
+                "snapshots": [],
+            },
+            {
+                "name": "WIN-APP01-PROD",
+                "power_state": "poweredOn",
+                "guest_os": "Microsoft Windows Server 2022 (64-bit)",
+                "vcpu": 8,
+                "memory_gb": 32,
+                "ip_address": "10.10.10.21",
+                "vmware_tools": "toolsOld",
+                "snapshots": [
+                    {
+                        "name": "Pre-Patch-2026-11",
+                        "age_days": 19,
+                        "stale": True,
+                    }
+                ],
+            },
+            {
+                "name": "WIN-UAT02-LAB",
+                "power_state": "poweredOff",
+                "guest_os": "Microsoft Windows Server 2019 (64-bit)",
+                "vcpu": 2,
+                "memory_gb": 8,
+                "ip_address": None,
+                "vmware_tools": "toolsNotRunning",
+                "snapshots": [],
+            },
         ],
     }
 
 
-def collect_vcenter_vms(host: str, user: str, password: str, port: int = 443, insecure: bool = False) -> dict:
-    """Connect to VMware vCenter via pyvmomi and collect virtual machine inventory."""
-    context = None
-    if insecure and hasattr(ssl, "_create_unverified_context"):
-        context = ssl._create_unverified_context()
+def collect_snapshots(
+    snapshot_list: List[vim.vm.SnapshotTree],
+    now_utc: dt.datetime,
+    max_days: int,
+) -> List[Dict[str, Any]]:
+    """Recursively flatten VM snapshot tree and flag stale snapshots."""
+    results: List[Dict[str, Any]] = []
+    for snap in snapshot_list:
+        created = snap.createTime
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=dt.timezone.utc)
+        age_days = (now_utc - created).days
+        results.append(
+            {
+                "name": snap.name,
+                "created_utc": created.isoformat(),
+                "age_days": age_days,
+                "stale": age_days > max_days,
+            }
+        )
+        if snap.childSnapshotList:
+            results.extend(collect_snapshots(snap.childSnapshotList, now_utc, max_days))
+    return results
 
-    si = SmartConnect(host=host, user=user, pwd=password, port=port, sslContext=context)
+
+def audit_live_vcenter(snapshot_max_days: int) -> Dict[str, Any]:
+    """Connect to live vCenter using environment variables and audit all VMs."""
+    host = os.getenv("VCENTER_HOST")
+    user = os.getenv("VCENTER_USER")
+    password = os.getenv("VCENTER_PASSWORD")
+    if not all([host, user, password]):
+        raise RuntimeError(
+            "Missing required environment variables: VCENTER_HOST, VCENTER_USER, VCENTER_PASSWORD"
+        )
+
+    context = ssl._create_unverified_context()
+    si = connect.SmartConnect(host=host, user=user, pwd=password, sslContext=context)
     try:
         content = si.RetrieveContent()
-        container = content.viewManager.CreateContainerView(content.rootFolder, [vim.VirtualMachine], True)
-        vms = []
-        powered_on = 0
-        powered_off = 0
+        view = content.viewManager.CreateContainerView(
+            content.rootFolder, [vim.VirtualMachine], True
+        )
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        vms_data: List[Dict[str, Any]] = []
+        stale_count = 0
 
-        for vm in container.view:
+        for vm in view.view:
             summary = vm.summary
-            config = summary.config
-            runtime = summary.runtime
-            power_state = str(runtime.powerState) if runtime and runtime.powerState else "unknown"
+            snaps: List[Dict[str, Any]] = []
+            if vm.snapshot and vm.snapshot.rootSnapshotList:
+                snaps = collect_snapshots(
+                    vm.snapshot.rootSnapshotList, now_utc, snapshot_max_days
+                )
+                stale_count += sum(1 for s in snaps if s["stale"])
 
-            if power_state == "poweredOn":
-                powered_on += 1
-            elif power_state == "poweredOff":
-                powered_off += 1
-
-            vms.append(
+            vms_data.append(
                 {
-                    "name": config.name if config else vm.name,
-                    "power_state": power_state,
-                    "guest_os": config.guestFullName if config and config.guestFullName else "N/A",
-                    "num_cpu": config.numCpu if config else 0,
-                    "memory_gb": round((config.memorySizeMB or 0) / 1024, 2) if config else 0,
+                    "name": vm.name,
+                    "power_state": str(summary.runtime.powerState),
+                    "guest_os": summary.config.guestFullName,
+                    "vcpu": summary.config.numCpu,
+                    "memory_gb": round(summary.config.memorySizeMB / 1024, 1),
+                    "ip_address": summary.guest.ipAddress,
+                    "vmware_tools": str(summary.guest.toolsStatus),
+                    "snapshots": snaps,
                 }
             )
 
-        container.Destroy()
+        view.Destroy()
+        powered_on = sum(1 for v in vms_data if v["power_state"] == "poweredOn")
         return {
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "mode": "live-vcenter",
+            "mode": "live",
             "vcenter_host": host,
+            "generated_at_utc": now_utc.isoformat(),
+            "snapshot_threshold_days": snapshot_max_days,
             "summary": {
-                "total_vms": len(vms),
+                "total_vms": len(vms_data),
                 "powered_on": powered_on,
-                "powered_off": powered_off,
+                "powered_off": len(vms_data) - powered_on,
+                "stale_snapshots_found": stale_count,
             },
-            "vms": vms,
+            "vms": vms_data,
         }
     finally:
-        Disconnect(si)
+        connect.Disconnect(si)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="VMware vCenter VM Inventory Audit Script")
-    parser.add_argument("--dry-run", action="store_true", help="Run with sample data without connecting to vCenter")
-    parser.add_argument("--host", default=os.getenv("VCENTER_HOST"), help="vCenter hostname or IP (or VCENTER_HOST env)")
-    parser.add_argument("--user", default=os.getenv("VCENTER_USER"), help="vCenter username (or VCENTER_USER env)")
-    parser.add_argument("--password", default=os.getenv("VCENTER_PASSWORD"), help="vCenter password (or VCENTER_PASSWORD env)")
-    parser.add_argument("--port", type=int, default=443, help="vCenter HTTPS port (default: 443)")
-    parser.add_argument("--insecure", action="store_true", help="Disable SSL certificate verification for lab/self-signed certs")
+    parser = argparse.ArgumentParser(
+        description="VMware vCenter VM Inventory & Snapshot Audit"
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true", help="Output realistic sample audit JSON"
+    )
+    parser.add_argument(
+        "--snapshot-max-days",
+        type=int,
+        default=7,
+        help="Flag snapshots older than N days (default: 7)",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default="",
+        help="Optional output file path (e.g., reports/vcenter_audit.json)",
+    )
     args = parser.parse_args()
 
-    if args.dry_run:
-        report = build_sample_audit()
-        print(json.dumps(report, indent=2))
-        return
-
-    if not args.host or not args.user or not args.password:
-        raise SystemExit(
-            "Missing vCenter credentials. Pass --host, --user, --password (or set VCENTER_HOST, VCENTER_USER, VCENTER_PASSWORD), or use --dry-run."
-        )
-
-    report = collect_vcenter_vms(
-        host=args.host,
-        user=args.user,
-        password=args.password,
-        port=args.port,
-        insecure=args.insecure,
+    report = (
+        get_sample_report(args.snapshot_max_days)
+        if args.dry_run
+        else audit_live_vcenter(args.snapshot_max_days)
     )
-    print(json.dumps(report, indent=2))
+    rendered = json.dumps(report, indent=2)
+
+    if args.output:
+        os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
+        with open(args.output, "w", encoding="utf-8") as fh:
+            fh.write(rendered + "\n")
+        print(f"Audit report saved to {args.output}")
+    else:
+        print(rendered)
 
 
 if __name__ == "__main__":
